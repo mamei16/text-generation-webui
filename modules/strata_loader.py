@@ -365,6 +365,14 @@ class StrataLoader:
         if shared.args.mmap_experts and "--mmap-experts" not in args:
             args.append("--mmap-experts")
 
+        if shared.args.abliterate_qwen3_8_next and "--control-vector-scaled" not in args:
+            args.extend(["--control-vector-scaled",
+                         (Path(cfg.get("cwd")).resolve() /
+                               "data/experimental-speed-projection/"
+                               "Qwen3.8-Flash-Next-experimental-speed-projection.gguf:1").as_posix(),
+                         "--cvec-mode", "project",
+                         "--control-vector-layer-range", "4", "44"])
+
         self.engine = StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=cfg.get("env"))
 
     def __enter__(self):

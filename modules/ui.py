@@ -171,7 +171,8 @@ def list_model_elements():
         'ctx_size_draft',
         'spec_type',
         'mmproj',
-        'mmap_experts'
+        'mmap_experts',
+        'abliterate_qwen3_8_next'
     ]
 
     return elements

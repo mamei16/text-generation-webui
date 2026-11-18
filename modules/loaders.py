@@ -8,7 +8,8 @@ loaders_and_params = OrderedDict({
         'ctx_size',
         'cache_type',
         'default_param_preset',
-        'mmap_experts'
+        'mmap_experts',
+        "abliterate_qwen3_8_next"
     ],
     'llama.cpp': [
         'gpu_layers',

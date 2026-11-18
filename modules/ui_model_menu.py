@@ -107,6 +107,8 @@ def create_ui():
 
                             with gr.Column():
                                 shared.gradio['mmap_experts'] = gr.Checkbox(label="mmap-experts", value=shared.args.mmap_experts)
+                                shared.gradio['abliterate_qwen3_8_next'] = gr.Checkbox(label="Abliterate Qwen 3.8-Flash-Next",
+                                                                                       value=shared.args.abliterate_qwen3_8_next)
 
                                 shared.gradio['cpu'] = gr.Checkbox(label="cpu", value=shared.args.cpu, info='Use PyTorch in CPU mode.')
                                 shared.gradio['disk'] = gr.Checkbox(label="disk", value=shared.args.disk)
