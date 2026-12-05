@@ -3,9 +3,28 @@ import re
 from datetime import datetime
 from pathlib import Path
 import json
+from collections import OrderedDict
 
 from modules import shared
 from modules.logging_colors import logger
+
+
+class LRUCache:
+
+    def __init__(self, func):
+        self.cache = OrderedDict()
+        self.func = func
+        self.maxsize = 128
+
+    def __call__(self, *args):
+        if args in self.cache:
+            self.cache.move_to_end(args)
+            return self.cache[args]
+        result = self.func(*args)
+        self.cache[args] = result
+        if len(self.cache) > self.maxsize:
+            self.cache.popitem(last=False)
+        return result
 
 
 # Helper function to get multiple values from shared.gradio

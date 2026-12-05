@@ -15,11 +15,30 @@ import regex as re
 from modules.strata.lifeline import popen
 from modules.strata.strata_control import vision_reader
 from modules.strata.utils import _timeout_env
+from modules.logging_colors import logger
+from modules.utils import LRUCache
 
 VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
 VISION_ENCODE_S = _timeout_env("STRATA_VISION_ENCODE_S", 300.0)
 ENGINE_READY_S = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
+
+
+def vision_env(cfg: dict, env: dict) -> dict:
+    """The image encoder's environment: the engine's, unless the config's vision section names its own "cuda_device"
+    (numbered like nvidia-smi) - then the encoder runs on that card alone, so a spare GPU can hold it while the engine
+    keeps all of its own cards' VRAM (#408, Efs-O).  Without it, nothing changes."""
+    dev = (cfg.get("vision") or {}).get("cuda_device")
+    if dev is None:
+        return env
+    env = dict(env)
+    if cfg.get("backend") == "hip":
+        env["HIP_VISIBLE_DEVICES"] = str(dev)
+    else:
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        env["CUDA_VISIBLE_DEVICES"] = str(dev)
+    return env
+
 
 def vision_start_error(line: str, log=None) -> str:
     """The message when the image encoder answered something other than READY.  #1445: a card in the Exclusive_Process
@@ -120,6 +139,7 @@ class Vision:
         """Start the reader.  When a GPU reader that has a CPU reader to fall back on does not start (the GPU runtime does not
         load, the card is not in its build, the card is busy), the CPU reader is started instead, for good, with one log line
         and no question."""
+        logger.info("[strata] loading the vision encoder...")
         try:
             self._start_reader()
         except (RuntimeError, OSError) as e:
@@ -127,7 +147,7 @@ class Vision:
             if fallback is None:
                 raise
             why = " ".join(str(e).split())[:240]
-            print(f"[strata] the GPU picture reader did not start ({why}); pictures are read on the CPU", flush=True)
+            logger.warning(f"[strata] the GPU picture reader did not start ({why}); pictures are read on the CPU", flush=True)
             self.spawn, self.fallback = fallback, None
             self._start_reader()
 
@@ -195,6 +215,7 @@ class Vision:
         self._start()
 
     @staticmethod
+    @LRUCache
     def load(source: str) -> bytes:
         if source.startswith("data:"):
             try:

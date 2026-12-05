@@ -1,10 +1,14 @@
 import json
+import os
+import shutil
 import threading
 import time
+import uuid
 from pathlib import Path
-from typing import Any, List
+from typing import List, Tuple
 
 from tqdm import tqdm
+import regex
 
 from modules import shared
 
@@ -12,10 +16,16 @@ from modules.logging_colors import logger
 from modules.strata.strata_main import (StrataEngine, EngineStarting, EngineStuck, EngineDied, EngineSilent,
                                         EngineNonFinite, QueueWaitExpired, CTX_SLACK, ByteTokenizer, Detokenizer,
                                         request_stats, request_timings, REPEAT_STOP_TOKENS, prompt_tokens_seen)
+from modules.strata.vision import Vision, vision_env, ClientGone
 
 THINK_END = "</think>"
 EOS_TOK = "<|im_end|>"
-strata_valid_cache_types = {"int8", "q4_0"}
+strata_valid_cache_types = {"int8", "q4_0", "fp16"}
+
+VISION_START = "<|vision_start|>"
+IMAGE_PAD = "<|image_pad|>"
+VISION_END = "<|vision_end|>"
+MEDIA_PLACEHOLDER = "<__media__>"
 
 
 class StrataLoader:
@@ -37,6 +47,7 @@ class StrataLoader:
         self.tok = None
         self.think_end_tok_id = None
         self.eos_tok_id = None
+        self.vision = None
 
         # Start the engine
         self._start_engine()
@@ -82,15 +93,124 @@ class StrataLoader:
 
         return sampling_params
 
-    def _process_images_for_generation(self, state: dict) -> List[Any]:
+    def _process_images_for_generation(self, prompt:str, state: dict) -> Tuple[str, List[Tuple[Path, int]]]:
         """
-        Process all possible image inputs and return PIL images
+        Encode every picture attached to the conversation with the vision encoder, in the order their corresponding
+        <__media__> placeholders appear in the prompt. Also, check if a tool response contains an "Image" key. If yes,
+        process the image from the "Image" path value and insert a <__media__> placeholder in its place.
+
+        -> prompt, [(embeddings file, number of image tokens), ...] or prompt, [] when no images have been attached.
+        Images that the encoder cannot process raise a ValueError.
         """
-        raise NotImplementedError
+        sources = []
+        if 'image_attachments' in state and state['image_attachments']:
+            sources = [attachment['image_data']
+                       for attachment in state['image_attachments']
+                       if attachment.get('type') == 'image' and 'image_data' in attachment]
+
+        # If view_image tool response, extract image path
+        tool_resp_pattern = "<tool_response>\n(.+)\n</tool_response>"
+        match = regex.search(tool_resp_pattern, prompt)
+        start_pos = 0
+        while match:
+            tool_response = match.group(1).strip()
+            try:
+                tool_response_dict = json.loads(tool_response)
+                if "Image" in tool_response_dict:
+                    image_path = tool_response_dict["Image"]
+                    image_path_exists = os.path.exists(image_path)
+                    if image_path_exists or (image_path,) in self.vision.load.cache:
+                        sources.append(image_path)
+                        img_placeholder = "<__media__>"
+                        if image_path_exists:       # We want the current version of the image if it exists
+                            self.vision.load.cache.pop((image_path,))   # So remove its path from the LRU cache
+                    else:
+                        img_placeholder = "Error: Image file doesn't exist"
+                    prompt = regex.sub(regex.escape(image_path), img_placeholder, prompt,
+                                       pos=start_pos + match.start(), endpos=start_pos + match.end())
+            except json.decoder.JSONDecodeError:
+                pass
+            start_pos = start_pos + match.end()
+            match = regex.search(tool_resp_pattern, prompt[start_pos:])
+
+        if not sources:
+            return prompt, []
+
+        if self.vision is None:
+            raise ValueError("the model was started without a vision encoder (its strata-<model>.json has no "
+                             "\"vision\" section), so it cannot read images")
+
+        # The encoder is a separate process; if it died (an OOM, a card reset), start a fresh one.  Its cache
+        # of already-encoded pictures is kept across a restart.
+        if not self.vision.alive():
+            try:
+                self.vision.restart()
+            except Exception as e:
+                logger.error(f"[strata] the vision encoder did not start: {e}")
+                raise ValueError(f"the vision encoder did not start: {e}") from None
+
+        # encode_all keeps a request's earlier embeddings files from being evicted by a later picture of the
+        # same request (#1072: with more than 64 unique images the first was deleted before the request read it);
+        # the stop button is honored between the pictures (#1999).
+        cancel = state.get("stop_event")
+        try:
+            encoded = self.vision.encode_all(sources, cancel)
+        except ClientGone:
+            raise  # the stop button: not the picture's fault
+        except Exception as e:
+            logger.error(f"Failed to encode an image: {e}")
+            raise ValueError(f"the image could not be read: {e}") from None
+
+        logger.info(f"[strata] encoded {len(encoded)} image(s): "
+                    + ", ".join(f"{n} token(s)" for _, n in encoded))
+        return prompt, encoded
+
+    def _insert_image_tokens(self, prompt: str, encoded: List[Tuple[Path, int]]) -> str:
+        """Write each picture's vision markers into the prompt in the place of its <__media__> placeholder,
+         expanded to one <|image_pad|> per image token."""
+        out, used = prompt, 0
+        for p, n in encoded:
+            head = out.find(MEDIA_PLACEHOLDER)
+            if head == -1:
+                break
+            out = out[:head] + VISION_START + IMAGE_PAD * n + VISION_END + out[head + len(MEDIA_PLACEHOLDER):]
+            used += 1
+        if used < len(encoded):
+            logger.warning(f"[strata] {len(encoded) - used} picture(s) have no <__media__> placeholder in the "
+                           "prompt: they are left out")
+        left = out.count(MEDIA_PLACEHOLDER)
+        if left:
+            logger.warning(f"[strata] {left} <__media__> placeholder(s) in the prompt with no corresponding picture "
+                           f"(removed from the history?): left as plain text")
+        return out
+
+    def _combined_embeddings_path(self, nbytes: int) -> Path:
+        """The target path of each request's combined image-embeddings file: /dev/shm when it has room (the engine
+        reads it back at once and it is deleted after the request), the vision encoder's directory otherwise.
+        Ported from Strata-main/serve/server.py:combined_embeddings_path (#874)."""
+        name = f"req-{uuid.uuid4().hex[:12]}.sve"
+        shm = Path("/dev/shm")
+        if os.name != "nt" and shm.is_dir() and os.access(shm, os.W_OK):
+            try:
+                if shutil.disk_usage(shm).free > 2 * nbytes + (16 << 20):
+                    return shm / f"strata-vision-{os.getpid()}-{name}"
+            except OSError:
+                pass
+        return Path(self.vision.dir) / name
+
+    def _write_combined_embeddings(self, encoded: List[Tuple[Path, int]]) -> Path:
+        """Concatenate multiple pictures' embedding files into a single file, as expected by the engine
+        (see: GENI mentions in strata server.py), and return its path. After each request, the file is deleted."""
+        path = self._combined_embeddings_path(sum(Path(p).stat().st_size for p, _ in encoded))
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_SHORT_LIVED", 0)
+        with os.fdopen(os.open(path, flags, 0o600), "wb") as f:
+            for p, _ in encoded:
+                f.write(Path(p).read_bytes())
+        return path
 
     def is_multimodal(self) -> bool:
         """Check if this model supports multimodal input."""
-        return shared.args.mmproj not in [None, 'None']
+        return shared.args.mmproj not in [None, 'None'] or self.vision is not None
 
     def max_tokens(self, prompt_ids):
         ctx = self.engine.max_context
@@ -108,6 +228,21 @@ class StrataLoader:
 
     def generate_with_streaming(self, prompt, state):
         sampling = self.prepare_sampling_params(state)
+
+        # Encode images first: the image encoder is a second child process and must not run on the GPU at the same
+        # time as the engine, so the pictures are encoded before the engine is given the prompt.
+        # Each <__media__> placeholder is replaced with vision markers, with the number of image_pad markers matching
+        # the number of image tokens for the corresponding picture.
+        embeddings_file, embeddings_keys = None, None
+        if self.is_multimodal():
+            prompt, encoded = self._process_images_for_generation(prompt, state)
+            if encoded:
+                prompt = self._insert_image_tokens(prompt, encoded)
+                embeddings_keys = [Path(p).stem[:16] for p, _ in encoded]  # #2228: the engine matches a
+                # picture by these keys, not by its embedding floats, so a re-encode of the same picture still
+                # hits the conversation cache.
+                sampling = {**sampling, "strata_img_keys": embeddings_keys}
+
         ids = self.encode(prompt)
         prompt_len = len(ids)
 
@@ -147,7 +282,13 @@ class StrataLoader:
                 else:
                     finished_reasoning = False
                     thinking_n = 0
-                gen = self.engine.generate(ids, max_new_tokens, sampling, cancel)
+                if embeddings_keys is not None and embeddings_file is None:
+                    try:
+                        embeddings_file = self._write_combined_embeddings(encoded)
+                    except Exception as e:
+                        raise ValueError(f"the image embeddings could not be written: {e}") from None
+                gen = self.engine.generate(ids, max_new_tokens, sampling, cancel,
+                                           embeddings=embeddings_file)
                 try:
                     for t in gen:
                         if shared.stop_everything or (stop_event and stop_event.is_set()):
@@ -304,6 +445,8 @@ class StrataLoader:
                 logger.info(stats_string + "\n")
             self.status["busy"] = False
             self.status.pop("tail", None)  # #212: the answer's end is not kept once it is done
+            if embeddings_file is not None:
+                Path(embeddings_file).unlink(missing_ok=True)
 
     def generate(self, prompt, state):
         output = ""
@@ -346,14 +489,37 @@ class StrataLoader:
         self.think_end_tok_id = self.encode(THINK_END)[0]
         self.eos_tok_id = self.encode(EOS_TOK)[0]
 
+        if cfg.get("vision"):
+            lazy_vision_loading = True
+            # relative paths are the config's cwd's, as for the engine below
+            vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
+                        if k in ("exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
+                    for k, v in cfg["vision"].items()}
+            # --mmproj on the command line overrides the config's picture model (#408-style: the vision section
+            # may point at a smaller one; the same card is used as the engine's, unless "cuda_device" says).
+            if shared.args.mmproj not in [None, "None"]:
+                vcfg["mmproj"] = os.path.abspath(str(shared.args.mmproj))
+            try:
+                self.vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
+                                     env=vision_env(cfg, os.environ), lazy=lazy_vision_loading)
+            except Exception as e:
+                logger.error(f"the vision encoder did not start: {e}")
+                raise
+
         args = cfg["args"]
+
+        if self.vision is not None:
+            args.append("--vision")
+
+        if shared.args.ctx_size > 0:
+            self.n_ctx = shared.args.ctx_size
         if "--max-context" in args:
             target_index = args.index("--max-context")
-            if shared.args.ctx_size > 0:
-                args[target_index+1] = str(shared.args.ctx_size)
-                self.n_ctx = shared.args.ctx_size
-            else:
-                self.n_ctx = int(args[target_index+1])
+            if not self.n_ctx:
+                self.n_ctx = int(args[target_index + 1])
+            args[target_index + 1] = str(self.n_ctx)
+        else:
+            args.extend(["--max-context", str(self.n_ctx)])
 
         if shared.args.cache_type in strata_valid_cache_types:
             if "--kv" in args:
@@ -388,7 +554,14 @@ class StrataLoader:
         self.stop()
 
     def stop(self):
-        """Stop the engine process."""
+        """Stop the engine process and, with it, the vision encoder and its work directory."""
         if self.engine:
             self.engine.close()
             self.engine = None
+        if self.vision is not None:
+            try:
+                self.vision.shutdown()
+            except Exception as e:
+                logger.warning(f"[strata] the vision encoder did not close cleanly: {e}")
+            finally:
+                self.vision = None
