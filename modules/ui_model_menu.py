@@ -7,6 +7,7 @@ from functools import partial
 from pathlib import Path
 
 import gradio as gr
+from numpy.random import choice
 
 from modules import loaders, shared, ui, utils
 from modules.logging_colors import logger
@@ -463,7 +464,16 @@ def handle_load_model_event_final(truncation_length, loader, state):
 
     show_separator, show_reasoning, show_thinking, show_preserve_thinking = utils.get_jinja_control_visibility(state.get('instruction_template_str', ''))
 
-    return [truncation_length, loader, gr.update(visible=show_separator), gr.update(visible=show_reasoning), gr.update(visible=show_thinking), gr.update(visible=show_preserve_thinking)]
+    if "Qwen4" in state.get('instruction_template_str', ''):
+        reasoning_levels = ['xhigh', 'high', 'low', 'off']
+        default = "high"
+    else:     # Default levels; Qwen-3.8 etc.
+        reasoning_levels = ['xhigh', 'medium', 'low']
+        default = "medium"
+
+    return [truncation_length, loader, gr.update(visible=show_separator),
+            gr.update(visible=show_reasoning, choices=reasoning_levels, value=default),
+            gr.update(visible=show_thinking), gr.update(visible=show_preserve_thinking)]
 
 
 def handle_unload_model_click():
