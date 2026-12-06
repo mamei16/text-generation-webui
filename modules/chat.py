@@ -1707,7 +1707,7 @@ def find_all_histories_with_first_prompts(state):
         with open(path, 'r', encoding='utf-8') as f:
             file_content = f.read()
 
-        if state['search_chat'] and state['search_chat'] not in file_content:
+        if not file_content.strip() or (state['search_chat'] and state['search_chat'] not in file_content):
             continue
 
         data = json.loads(file_content)
@@ -1838,7 +1838,14 @@ def load_history(unique_id, character, mode):
     if not p.exists():
         return {'internal': [], 'visible': [], 'metadata': {}}
 
-    f = json.loads(open(p, 'rb').read())
+    with open(p, 'rb') as f:
+        history_file_str = f.read()
+
+    if not history_file_str.strip():
+        logger.warning(f"History file at path {p.as_posix()} is empty")
+        return {'internal': [], 'visible': [], 'metadata': {}}
+
+    f = json.loads(history_file_str)
     if 'internal' in f and 'visible' in f:
         history = f
     else:
