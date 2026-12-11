@@ -97,7 +97,7 @@ group.add_argument('--extra-flags', type=str, default=None, help='Extra flags to
 # Strata
 group = parser.add_argument_group('Strata')
 group.add_argument('--mmap-experts', action='store_true', help='Memory-map experts instead of (off-)loading them into RAM')
-group.add_argument('--abliterate-qwen3-8-next', action='store_true', help='Apply abliteration LoRa to Qwen 3.8-Flash-Next')
+group.add_argument('--abliterate_strata_model', action='store_true', help='Apply abliteration control vector to Qwen 3.8-Flash-Next or Qwen4-35B-A3B')
 
 
 # Transformers/Accelerate

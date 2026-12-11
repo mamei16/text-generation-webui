@@ -531,13 +531,28 @@ class StrataLoader:
         if shared.args.mmap_experts and "--mmap-experts" not in args:
             args.append("--mmap-experts")
 
-        if shared.args.abliterate_qwen3_8_next and "--control-vector-scaled" not in args:
-            args.extend(["--control-vector-scaled",
-                         (Path(cfg.get("cwd")).resolve() /
-                               "data/experimental-speed-projection/"
-                               "Qwen3.8-Flash-Next-experimental-speed-projection.gguf:1").as_posix(),
-                         "--cvec-mode", "project",
-                         "--control-vector-layer-range", "4", "44"])
+        model_name = cfg["model_name"].lower()
+        if shared.args.abliterate_strata_model and "--control-vector-scaled" not in args:
+            if "qwen3.8-flash-next" in model_name:
+                args.extend(["--control-vector-scaled",
+                             (Path(cfg.get("cwd")).resolve() /
+                                   "data/experimental-speed-projection/"
+                                   "Qwen3.8-Flash-Next-experimental-speed-projection.gguf:1").as_posix(),
+                             "--cvec-mode", "project",
+                             "--control-vector-layer-range", "4", "44"])
+            elif "qwen4" in model_name:
+                control_vec_path = Path(cfg.get("cwd")).resolve() / ("data/experimental-speed-projection/"
+                                                                     "qwen4-35b-a3b-cvec-nht.gguf")
+                if control_vec_path.exists():
+                    args.extend(["--control-vector-scaled",
+                                 control_vec_path.as_posix() + ":1",
+                                 "--cvec-mode", "project",
+                                 "--control-vector-layer-range", "1", "39"])
+                else:
+                    logger.error(f"{control_vec_path} does not exist. Loading model with control vector applied.")
+            else:
+                logger.error(f"Only Qwen3.8-Flash-Next and Qwen4-35B-A3B can be abliterated, but model name is"
+                             f" {model_name}")
 
         self.engine = StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=cfg.get("env"))
 

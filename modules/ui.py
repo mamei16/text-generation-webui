@@ -172,7 +172,7 @@ def list_model_elements():
         'spec_type',
         'mmproj',
         'mmap_experts',
-        'abliterate_qwen3_8_next'
+        'abliterate_strata_model'
     ]
 
     return elements
