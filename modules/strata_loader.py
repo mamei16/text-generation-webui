@@ -108,9 +108,23 @@ class StrataLoader:
                        for attachment in state['image_attachments']
                        if attachment.get('type') == 'image' and 'image_data' in attachment]
 
-        # If view_image tool response, extract image path
-        tool_resp_pattern = "<tool_response>\n(.+)\n</tool_response>"
-        match = regex.search(tool_resp_pattern, prompt)
+        # If view_image tool response, extract image path. Tool responses are wrapped with
+        # chat-template specific markers, so try all known templates.
+        tool_resp_patterns = [
+            "<tool_response>\n(.+)\n</tool_response>",  # Qwen 3.8
+            "<\|im_start\|>tool\n(.+)\n<\|im_end\|>",   # Qwen 4
+        ]
+
+        def find_next_tool_response(text):
+            """Return the earliest match of any tool response pattern in text, or None."""
+            best = None
+            for pattern in tool_resp_patterns:
+                m = regex.search(pattern, text)
+                if m is not None and (best is None or m.start() < best.start()):
+                    best = m
+            return best
+
+        match = find_next_tool_response(prompt)
         start_pos = 0
         while match:
             tool_response = match.group(1).strip()
@@ -123,7 +137,7 @@ class StrataLoader:
                         sources.append(image_path)
                         img_placeholder = "<__media__>"
                         if image_path_exists:       # We want the current version of the image if it exists
-                            self.vision.load.cache.pop((image_path,))   # So remove its path from the LRU cache
+                            self.vision.load.cache.pop((image_path,), None)   # So remove its path from the LRU cache
                     else:
                         img_placeholder = "Error: Image file doesn't exist"
                     prompt = regex.sub(regex.escape(image_path), img_placeholder, prompt,
@@ -131,7 +145,7 @@ class StrataLoader:
             except json.decoder.JSONDecodeError:
                 pass
             start_pos = start_pos + match.end()
-            match = regex.search(tool_resp_pattern, prompt[start_pos:])
+            match = find_next_tool_response(prompt[start_pos:])
 
         if not sources:
             return prompt, []
